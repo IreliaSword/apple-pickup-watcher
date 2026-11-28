@@ -1,0 +1,2 @@
+f4540aeb62dc09cc1b57bcd117f26a410b3625f4bf8cb4806377c9084eb02578  Apple-Pickup-Watcher-0.7.0-purchase-assistant-stage1-x64-setup.exe
+af5ed611fcdef308ca429cd26c51c438ee71231c913f1e3f298588efe6faa73f  Apple-Pickup-Watcher-0.7.0-purchase-assistant-stage1-x64.msi

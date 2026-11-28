@@ -30,3 +30,5 @@ pub mod watcher;
 pub mod proxy_pool;
 
 pub mod proxy_sources;
+
+pub mod purchase;

@@ -18,6 +18,9 @@ import type {
   CategoryOption,
   Product,
   ProxyPoolStatus,
+  CheckoutMode,
+  PurchasePreferences,
+  PurchaseStatus,
   Region,
   Settings,
   Store,
@@ -36,6 +39,9 @@ const MAX_LOG_LINES = 300;
 export interface UiState {
   rows: TargetState[];
   proxyPool: ProxyPoolStatus | null;
+  purchaseAssistant: PurchaseStatus | null;
+  purchaseBusy: boolean;
+  purchaseNotice: string | null;
   running: boolean;
   /** 非 null 表示「当前的状态不可信」，界面要挂一条持续可见的告警。 */
   trouble: Trouble | null;
@@ -80,11 +86,15 @@ const DEFAULT_SETTINGS: Settings = {
   proxies: [],
   autoProxyPoolEnabled: false,
   autoProxyPoolSource: "publicFeeds",
+  purchaseAssistant: { enabled: false, checkoutMode: "account", priority: [] },
 };
 
 let state: UiState = {
   rows: [],
   proxyPool: null,
+  purchaseAssistant: null,
+  purchaseBusy: false,
+  purchaseNotice: null,
   running: false,
   trouble: null,
   pacing: null,
@@ -203,6 +213,10 @@ export function connect(): Promise<void> {
     unlisteners = await Promise.all([
       listen<WatcherEvent>(EVENT_CHANNEL, (e) => applyEvent(e.payload)),
       listen<ProxyPoolStatus>("watcher://proxy-pool", (e) => update({ proxyPool: e.payload })),
+      listen<PurchaseStatus>("watcher://purchase-assistant", (e) => {
+        purchaseRequest += 1;
+        applyPurchaseStatus(e.payload);
+      }),
       // 这条通道不只在启动时用：发提醒失败、打开购物袋失败也走这里，前缀不能写死成「启动」。
       listen<string>(NOTICE_CHANNEL, (e) => pushLog(`提示：${e.payload}`)),
     ]);
@@ -216,6 +230,7 @@ export function connect(): Promise<void> {
     ]);
     update({ regions, categories, settings, rows, running, ready: true });
     void loadProxyPoolStatus();
+    void loadPurchaseStatus();
     await loadCatalog(settings.locale);
     // 启动时静默查一次。查不到就算了，不打扰用户 —— 网络不通、GitHub 抽风
     // 都会走到这里，跟「有没有新版本」是两回事。
@@ -256,9 +271,16 @@ export async function loadCatalog(locale: string): Promise<void> {
   }
 }
 
+// Non-purchase commands return whole settings snapshots. Preserve a newer
+// purchase event/save rather than briefly restoring its old mode or priority.
+function preserveNewerPurchase(saved: Settings, request: number): Settings {
+  return request === purchaseRequest ? saved : { ...saved, purchaseAssistant: state.settings.purchaseAssistant };
+}
+
 export async function saveSettings(next: Settings): Promise<void> {
+  const request = purchaseRequest;
   try {
-    const saved = await invoke<Settings>("save_settings", { settings: next });
+    const saved = preserveNewerPurchase(await invoke<Settings>("save_settings", { settings: next }), request);
     if (saved.locale !== state.settings.locale) {
       // 新地区目录返回之前不能沿用旧门店/型号，否则会添加跨区监控目标。
       catalogRequest += 1;
@@ -267,6 +289,7 @@ export async function saveSettings(next: Settings): Promise<void> {
     } else {
       update({ settings: saved });
     }
+    if (state.ready) void loadPurchaseStatus();
   } catch (err) {
     pushLog(`保存设置失败：${String(err)}`);
   }
@@ -279,8 +302,9 @@ export async function saveSettings(next: Settings): Promise<void> {
  * 拿回存好的设置；界面上的渠道标签就按存回来的位置显示。
  */
 export async function setPushUrls(urls: string[]): Promise<void> {
+  const request = purchaseRequest;
   try {
-    const saved = await invoke<Settings>("set_push_urls", { urls });
+    const saved = preserveNewerPurchase(await invoke<Settings>("set_push_urls", { urls }), request);
     update({ settings: saved });
   } catch (err) {
     pushLog(`保存推送地址失败：${String(err)}`);
@@ -299,6 +323,7 @@ export async function setTargets(targets: Target[]): Promise<void> {
   try {
     const rows = await invoke<TargetState[]>("set_targets", { targets });
     update({ rows, settings: { ...state.settings, targets } });
+    if (state.ready) void loadPurchaseStatus();
   } catch (err) {
     pushLog(`更新监控列表失败：${String(err)}`);
   }
@@ -313,8 +338,9 @@ export async function stopWatching(): Promise<void> {
 }
 
 export async function setIntervalRange(minSeconds: number, maxSeconds: number): Promise<void> {
+  const request = purchaseRequest;
   try {
-    const saved = await invoke<Settings>("set_interval_range", { minSeconds, maxSeconds });
+    const saved = preserveNewerPurchase(await invoke<Settings>("set_interval_range", { minSeconds, maxSeconds }), request);
     update({ settings: saved });
   } catch (err) {
     pushLog(`设置查询间隔失败：${String(err)}`);
@@ -416,4 +442,43 @@ export async function refreshAutoProxyPool(): Promise<void> {
   } catch (err) {
     pushLog(`更新代理订阅失败：${String(err)}`);
   }
+}
+
+let purchaseRequest = 0;
+function applyPurchaseStatus(status: PurchaseStatus): void {
+  update({ purchaseAssistant: status, settings: { ...state.settings, purchaseAssistant: status.preferences } });
+}
+
+export async function loadPurchaseStatus(): Promise<void> {
+  const request = ++purchaseRequest;
+  try {
+    const status = await invoke<PurchaseStatus>("get_purchase_assistant");
+    if (request === purchaseRequest) applyPurchaseStatus(status);
+  } catch (err) {
+    if (request === purchaseRequest) update({ purchaseNotice: `读取购买助手状态失败：${String(err)}` });
+  }
+}
+
+export async function savePurchasePreferences(preferences: PurchasePreferences): Promise<void> {
+  if (state.purchaseBusy) return;
+  update({ purchaseBusy: true, purchaseNotice: null });
+  const request = ++purchaseRequest;
+  try {
+    const status = await invoke<PurchaseStatus>("save_purchase_preferences", { preferences });
+    if (request === purchaseRequest) applyPurchaseStatus(status);
+  } catch (err) {
+    update({ purchaseNotice: `保存购买助手设置失败：${String(err)}` });
+    await loadPurchaseStatus();
+  } finally { update({ purchaseBusy: false }); }
+}
+
+export async function preparePurchaseBrowser(mode: CheckoutMode): Promise<void> {
+  if (state.purchaseBusy) return;
+  update({ purchaseBusy: true, purchaseNotice: null });
+  try {
+    const message = await invoke<string>("prepare_purchase_browser", { mode });
+    update({ purchaseNotice: message });
+  } catch (err) {
+    update({ purchaseNotice: `打开购买浏览器失败：${String(err)}` });
+  } finally { update({ purchaseBusy: false }); }
 }

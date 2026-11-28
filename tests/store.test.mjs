@@ -191,3 +191,60 @@ test("proxy pool refresh uses dedicated IPC and does not replace manual settings
   assert.equal(app.snapshot().proxyPool, status);
   assert.match(app.snapshot().logs.at(-1), /更新代理订阅失败/);
 });
+
+test("purchase preferences use dedicated IPC without replacing stock targets or proxies", async () => {
+  const app = setup();
+  const original = app.snapshot().settings;
+  const preferences = { enabled: true, checkoutMode: "guest", priority: ["ja_JP|B", "ja_JP|A"] };
+  app.handlers.save_purchase_preferences = ({ preferences }) => ({ phase: "waiting", preferences, products: [], message: "waiting", target: null, activeMode: null });
+  await app.savePurchasePreferences(preferences);
+  assert.deepEqual(app.calls.map((c) => c.command), ["save_purchase_preferences"]);
+  assert.deepEqual(app.snapshot().settings.purchaseAssistant, preferences);
+  assert.equal(app.snapshot().settings.targets, original.targets);
+  assert.equal(app.snapshot().settings.proxies, original.proxies);
+  assert.equal(app.snapshot().purchaseBusy, false);
+});
+
+test("a stale purchase status response cannot undo a newer path selection", async () => {
+  const app = setup(); const old = deferred();
+  app.handlers.get_purchase_assistant = () => old.promise;
+  const pending = app.loadPurchaseStatus();
+  const preferences = { enabled: true, checkoutMode: "guest", priority: [] };
+  app.handlers.save_purchase_preferences = () => ({ preferences, products: [], message: "new", phase: "waiting" });
+  await app.savePurchasePreferences(preferences);
+  old.resolve({ preferences: { ...preferences, checkoutMode: "account" }, products: [], message: "old", phase: "waiting" });
+  await pending;
+  assert.equal(app.snapshot().settings.purchaseAssistant.checkoutMode, "guest");
+  assert.equal(app.snapshot().purchaseAssistant.message, "new");
+});
+
+test("browser preparation is single-flight and reports failures without touching inventory", async () => {
+  const app = setup(); const preparation = deferred();
+  app.handlers.prepare_purchase_browser = () => preparation.promise;
+  const before = app.snapshot().rows;
+  const pending = app.preparePurchaseBrowser("account");
+  await app.preparePurchaseBrowser("guest");
+  assert.equal(app.calls.length, 1);
+  preparation.reject(new Error("Chrome missing"));
+  await pending;
+  assert.match(app.snapshot().purchaseNotice, /Chrome missing/);
+  assert.equal(app.snapshot().purchaseBusy, false);
+  assert.equal(app.snapshot().rows, before);
+});
+
+
+test("delayed ordinary settings responses cannot restore an older checkout mode or priority", async () => {
+  for (const command of ["save_settings", "set_push_urls", "set_interval_range"]) {
+    const app = setup(); const response = deferred();
+    const old = app.snapshot().settings;
+    app.handlers[command] = () => response.promise;
+    const pending = command === "save_settings" ? app.saveSettings({ ...old, soundEnabled: false })
+      : command === "set_push_urls" ? app.setPushUrls([]) : app.setIntervalRange(60, 90);
+    const preferences = { enabled: true, checkoutMode: "guest", priority: ["ja_JP|B", "ja_JP|A"] };
+    app.handlers.save_purchase_preferences = () => ({ preferences, phase: "waiting", products: [] });
+    await app.savePurchasePreferences(preferences);
+    response.resolve({ ...old, soundEnabled: false }); await pending;
+    assert.deepEqual(app.snapshot().settings.purchaseAssistant, preferences, command);
+    assert.equal(app.snapshot().settings.soundEnabled, false);
+  }
+});

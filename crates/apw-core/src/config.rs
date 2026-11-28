@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{REGIONS, Target, region_by_locale};
+use crate::purchase::PurchasePreferences;
 
 /// 默认查询间隔（秒）。
 ///
@@ -162,6 +163,8 @@ pub struct Settings {
     pub auto_proxy_pool_enabled: bool,
     /// publicFeeds (default) or proxy5Browser. Manual proxies are retained.
     pub auto_proxy_pool_source: String,
+    /// Read-only preparation; no credentials or payment details.
+    pub purchase_assistant: PurchasePreferences,
 }
 
 /// 内置地区表里的第一个 locale，作为兜底取值。
@@ -186,6 +189,7 @@ impl Default for Settings {
             proxies: Vec::new(),
             auto_proxy_pool_enabled: false,
             auto_proxy_pool_source: "publicFeeds".into(),
+            purchase_assistant: PurchasePreferences::default(),
         }
     }
 }
@@ -247,6 +251,7 @@ impl Settings {
             }
         }
         self.targets = kept;
+        self.purchase_assistant.normalize(&self.targets);
 
         // 代理地址只留合法的：写错的留着只会让每一轮查询都撞一次「代理地址无效」。
         self.proxies = normalize_proxies(&self.proxies);
@@ -735,6 +740,7 @@ impl LegacySettings {
             proxies: fallback.proxies,
             auto_proxy_pool_enabled: false,
             auto_proxy_pool_source: "publicFeeds".into(),
+            purchase_assistant: PurchasePreferences::default(),
         };
         settings.normalize();
         settings

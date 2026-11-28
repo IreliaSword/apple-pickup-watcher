@@ -26,6 +26,8 @@ use tauri_plugin_updater::UpdaterExt;
 mod auto_open;
 mod notification_queue;
 mod proxy_pool;
+mod purchase_assistant;
+mod purchase_browser;
 
 use auto_open::AutoOpenBag;
 
@@ -59,6 +61,7 @@ struct CategoryDto {
 struct AppState {
     watcher: Watcher,
     pool: proxy_pool::PoolService,
+    purchase: purchase_assistant::Service,
     catalog: Catalog,
     http: reqwest::Client,
     /// 设置的内存副本。写盘失败不该让界面卡住，所以内存副本是权威的展示来源。
@@ -77,16 +80,27 @@ impl AppState {
 
     /// 更新内存副本并尝试落盘。落盘失败只报错，不回滚内存 ——
     /// 用户的操作已经生效了，没道理因为磁盘问题把界面弹回去。
-    fn put_settings(&self, next: Settings) -> Result<(), String> {
-        let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
-        *guard = next;
-        let to_save = guard.clone();
-        drop(guard);
+    fn put_settings(&self, mut next: Settings) -> Result<(), String> {
+        self.update_settings(|current| {
+            // Ordinary saves must not overwrite concurrently edited purchase
+            // preferences with a stale whole-settings snapshot.
+            next.purchase_assistant = current.purchase_assistant.clone();
+            next.purchase_assistant.normalize(&next.targets);
+            *current = next;
+        })
+        .map(|_| ())
+    }
 
-        match &self.store {
-            Some(store) => store.save(&to_save).map_err(|e| e.to_string()),
-            None => Ok(()),
+    fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        change(&mut guard);
+        self.purchase.configure(&guard.purchase_assistant);
+        // Keep memory, task cancellation and disk writes ordered under one lock.
+        // A save error still leaves the in-memory change in effect.
+        if let Some(store) = &self.store {
+            store.save(&guard).map_err(|e| e.to_string())?;
         }
+        Ok(guard.clone())
     }
 }
 
@@ -173,8 +187,10 @@ async fn save_settings(
         )
         .await?;
 
-    state.put_settings(next.clone())?;
-    Ok(next)
+    let persisted = state.put_settings(next);
+    publish_purchase(&app);
+    persisted?;
+    Ok(state.settings_snapshot())
 }
 
 /// 用界面上的推送地址列表整体替换现有的。
@@ -208,6 +224,48 @@ async fn refresh_proxy_pool(
     state.pool.refresh().await
 }
 
+fn publish_purchase(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let status = state
+            .purchase
+            .status(&state.settings_snapshot(), &state.catalog);
+        let _ = app.emit(purchase_assistant::EVENT, status);
+    }
+}
+
+#[tauri::command]
+fn get_purchase_assistant(state: tauri::State<'_, AppState>) -> purchase_assistant::Status {
+    state
+        .purchase
+        .status(&state.settings_snapshot(), &state.catalog)
+}
+
+#[tauri::command]
+fn save_purchase_preferences(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    preferences: apw_core::purchase::PurchasePreferences,
+) -> Result<purchase_assistant::Status, String> {
+    let persisted = state.update_settings(|settings| {
+        settings.purchase_assistant = preferences;
+        settings.purchase_assistant.normalize(&settings.targets);
+    });
+    publish_purchase(&app);
+    let saved = persisted?;
+    Ok(state.purchase.status(&saved, &state.catalog))
+}
+
+#[tauri::command]
+async fn prepare_purchase_browser(
+    state: tauri::State<'_, AppState>,
+    mode: apw_core::purchase::CheckoutMode,
+) -> Result<String, String> {
+    let service = state.purchase.clone();
+    tokio::task::spawn_blocking(move || service.prepare(mode))
+        .await
+        .map_err(|_| "浏览器准备任务异常结束".to_string())?
+}
+
 #[tauri::command]
 async fn get_snapshot(state: tauri::State<'_, AppState>) -> Result<Vec<TargetState>, String> {
     Ok(state.watcher.snapshot().await)
@@ -215,6 +273,7 @@ async fn get_snapshot(state: tauri::State<'_, AppState>) -> Result<Vec<TargetSta
 
 #[tauri::command]
 async fn set_targets(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     targets: Vec<Target>,
 ) -> Result<Vec<TargetState>, String> {
@@ -224,7 +283,10 @@ async fn set_targets(
     state.watcher.set_targets(targets.clone()).await;
     let mut next = state.settings_snapshot();
     next.targets = targets;
-    state.put_settings(next)?;
+    next.purchase_assistant.normalize(&next.targets);
+    let persisted = state.put_settings(next);
+    publish_purchase(&app);
+    persisted?;
     Ok(state.watcher.snapshot().await)
 }
 
@@ -427,6 +489,33 @@ async fn pump_events(app: AppHandle, mut events: tokio::sync::mpsc::Receiver<Eve
             auto_open_bag.on_run_state_changed(*running);
         }
 
+        if let Some(state) = app.try_state::<AppState>() {
+            let settings = state.settings_snapshot();
+            let job = state.purchase.on_event(&event, &settings, &state.catalog);
+            if job.is_some()
+                || matches!(
+                    &event,
+                    Event::RunStateChanged { .. } | Event::CycleComplete { .. }
+                )
+            {
+                publish_purchase(&app);
+            }
+            if let Some(job) = job {
+                let service = state.purchase.clone();
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if tokio::task::spawn_blocking(move || service.run(job))
+                        .await
+                        .is_err()
+                    {
+                        let _ =
+                            handle.emit(NOTICE_CHANNEL, "购买助手任务异常结束；不会自动重试下单。");
+                    }
+                    publish_purchase(&handle);
+                });
+            }
+        }
+
         if let Event::InStock { state } = &event {
             let target = &state.target;
             let notification = Notification::new(
@@ -444,11 +533,14 @@ async fn pump_events(app: AppHandle, mut events: tokio::sync::mpsc::Receiver<Eve
                 .unwrap_or_default();
 
             use tauri_plugin_opener::OpenerExt;
-            if let Err(err) =
-                auto_open_bag.open_if_needed(settings.open_bag_on_hit, &target.locale, |url| {
-                    app.opener().open_url(url, None::<&str>)
-                })
-            {
+            if let Err(err) = auto_open_bag.open_if_needed(
+                settings.open_bag_on_hit
+                    && !app
+                        .try_state::<AppState>()
+                        .is_some_and(|state| state.purchase.blocks_legacy_open()),
+                &target.locale,
+                |url| app.opener().open_url(url, None::<&str>),
+            ) {
                 let _ = app.emit(NOTICE_CHANNEL, format!("打开购物袋失败：{err}"));
             }
 
@@ -619,8 +711,16 @@ pub fn run() {
                     .join("proxy5-browser"),
             );
             let pool_task = pool.clone();
+            let purchase = purchase_assistant::Service::new(
+                app.path()
+                    .app_local_data_dir()
+                    .map(|p| p.join("purchase-browser"))
+                    .map_err(|_| "无法定位购买浏览器的私有资料目录；不会使用日常浏览器。".into()),
+                settings.purchase_assistant.clone(),
+            );
             app.manage(AppState {
                 watcher,
+                purchase,
                 pool,
                 catalog,
                 http: reqwest::Client::new(),
@@ -664,6 +764,9 @@ pub fn run() {
             list_products,
             refresh_products,
             get_settings,
+            get_purchase_assistant,
+            save_purchase_preferences,
+            prepare_purchase_browser,
             get_proxy_pool_status,
             refresh_proxy_pool,
             save_settings,
@@ -680,4 +783,130 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 应用启动失败");
+}
+
+#[cfg(test)]
+mod purchase_settings_tests {
+    use super::*;
+    use apw_core::purchase::{CheckoutMode, PurchasePreferences, product_key};
+
+    fn target(part: &str) -> Target {
+        Target {
+            locale: "ja_JP".into(),
+            store_number: "R1".into(),
+            store_title: "store".into(),
+            part_number: part.into(),
+            product_name: "phone".into(),
+            companion_part: None,
+            pickup_location: None,
+        }
+    }
+
+    fn state() -> AppState {
+        let settings = Settings::default();
+        let client = AppleClient::new(ClientConfig::default()).unwrap();
+        // No engine is spawned and no proxy source is run: these tests are offline.
+        let (watcher, _, _) = Watcher::new(client.clone(), WatcherConfig::default());
+        AppState {
+            watcher,
+            pool: proxy_pool::PoolService::new(
+                client,
+                false,
+                "publicFeeds".into(),
+                "unused".into(),
+            ),
+            purchase: purchase_assistant::Service::new(
+                Err("offline fixture".into()),
+                settings.purchase_assistant.clone(),
+            ),
+            catalog: Catalog::new(),
+            http: reqwest::Client::new(),
+            settings: RwLock::new(settings),
+            store: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_ordinary_settings_cannot_undo_a_dedicated_purchase_save() {
+        let state = state();
+        let a = target("MK264J/A");
+        let b = target("MK274J/A");
+        let mut baseline = state.settings_snapshot();
+        baseline.targets = vec![a.clone(), b.clone()];
+        baseline.proxies = vec!["http://127.0.0.1:18080".into()];
+        state.put_settings(baseline).unwrap();
+        let mut stale = state.settings_snapshot();
+        let preferences = PurchasePreferences {
+            enabled: true,
+            checkout_mode: CheckoutMode::Guest,
+            priority: vec![product_key(&b), product_key(&a)],
+        };
+        let saved = state
+            .update_settings(|settings| settings.purchase_assistant = preferences.clone())
+            .unwrap();
+        assert_eq!(saved.targets, stale.targets);
+        assert_eq!(saved.proxies, stale.proxies);
+        stale.sound_enabled = false;
+        state.put_settings(stale).unwrap();
+        let current = state.settings_snapshot();
+        assert_eq!(current.purchase_assistant, preferences);
+        assert!(!current.sound_enabled);
+        assert!(state.purchase.blocks_legacy_open());
+    }
+
+    #[tokio::test]
+    async fn target_edits_normalize_priority_and_keep_the_task_gate_in_sync() {
+        let state = state();
+        let a = target("MK264J/A");
+        let b = target("MK274J/A");
+        let c = target("MK294J/A");
+        let mut baseline = state.settings_snapshot();
+        baseline.targets = vec![a.clone(), b.clone()];
+        state.put_settings(baseline).unwrap();
+        state
+            .update_settings(|settings| {
+                settings.purchase_assistant.enabled = true;
+                settings.purchase_assistant.priority = vec![product_key(&b), product_key(&a)];
+            })
+            .unwrap();
+        let mut changed = state.settings_snapshot();
+        changed.targets = vec![a.clone(), c.clone()];
+        state.put_settings(changed).unwrap();
+        let settings = state.settings_snapshot();
+        assert_eq!(
+            settings.purchase_assistant.priority,
+            [product_key(&a), product_key(&c)]
+        );
+        state.purchase.on_event(
+            &Event::RunStateChanged { running: true },
+            &settings,
+            &state.catalog,
+        );
+        let hit = TargetState {
+            target: c,
+            availability: apw_core::model::Availability::InStock,
+            last_checked_ms: Some(10),
+            consecutive_failures: 0,
+        };
+        state.purchase.on_event(
+            &Event::InStock { state: hit.clone() },
+            &settings,
+            &state.catalog,
+        );
+        assert!(
+            state
+                .purchase
+                .on_event(
+                    &Event::CycleComplete {
+                        snapshot: vec![hit],
+                        next_check_in_secs: 30,
+                        paced: false,
+                        healthy: true,
+                    },
+                    &settings,
+                    &state.catalog
+                )
+                .is_some()
+        );
+    }
 }

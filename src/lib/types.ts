@@ -97,6 +97,7 @@ export interface Settings {
   proxies: string[];
   autoProxyPoolEnabled: boolean;
   autoProxyPoolSource: "publicFeeds" | "proxy5Browser";
+  purchaseAssistant: PurchasePreferences;
 }
 
 /** 监控目标的唯一键，与 Rust 侧 Target::key 的构成保持一致。 */
@@ -248,4 +249,27 @@ export interface ProxyPoolStatus {
   targetSize: number;
   lastRefreshMs: number | null;
   entries: { slot: number; url: string; source: string; responded: boolean }[];
+}
+
+
+export type CheckoutMode = "account" | "guest";
+export interface PurchasePreferences {
+  enabled: boolean;
+  checkoutMode: CheckoutMode;
+  /** Locale|SKU. Store selection remains in monitoring targets. */
+  priority: string[];
+}
+export interface PurchaseProduct {
+  key: string;
+  title: string;
+  partNumber: string;
+  storeTitles: string[];
+}
+export interface PurchaseStatus {
+  phase: "disabled" | "waiting" | "opening" | "opened" | "error";
+  message: string;
+  target: Target | null;
+  activeMode: CheckoutMode | null;
+  preferences: PurchasePreferences;
+  products: PurchaseProduct[];
 }

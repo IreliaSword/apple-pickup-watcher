@@ -95,6 +95,10 @@ fn 样例设置() -> Settings {
         proxies: Vec::new(),
         auto_proxy_pool_enabled: false,
         auto_proxy_pool_source: "publicFeeds".into(),
+        purchase_assistant: apw_core::purchase::PurchasePreferences {
+            priority: vec!["zh_CN|MG724CH/A".into(), "zh_CN|MG0A4CH/A".into()],
+            ..Default::default()
+        },
     }
 }
 
@@ -507,11 +511,16 @@ fn 设置的线上格式是小驼峰() {
         "soundEnabled",
         "openBagOnHit",
         "proxies",
+        "autoProxyPoolEnabled",
+        "autoProxyPoolSource",
+        "purchaseAssistant",
     ] {
         assert!(obj.contains_key(key), "缺少字段 {key}：{value}");
     }
     assert!(!obj.contains_key("interval_seconds"), "不该有蛇形字段");
-    assert_eq!(obj.len(), 12);
+    assert_eq!(obj.len(), 13);
+    assert!(value["purchaseAssistant"].get("checkoutMode").is_some());
+    assert!(value["purchaseAssistant"].get("checkout_mode").is_none());
 }
 
 #[test]

@@ -16,6 +16,7 @@ import { Combobox } from "@/components/Combobox";
 import { LogFooter } from "@/components/LogFooter";
 import { MultiCombobox } from "@/components/MultiCombobox";
 import { WatchList } from "@/components/WatchList";
+import { PurchaseAssistant } from "@/components/PurchaseAssistant";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -59,6 +60,8 @@ import {
   installUpdate,
   refreshProducts,
   refreshAutoProxyPool,
+  savePurchasePreferences,
+  preparePurchaseBrowser,
   saveSettings,
   setCategory,
   setIntervalRange,
@@ -705,6 +708,7 @@ export default function App() {
                 <Switch
                   id="openbag"
                   checked={ui.settings.openBagOnHit}
+                  disabled={ui.settings.purchaseAssistant?.enabled}
                   onCheckedChange={(v) => void saveSettings({ ...ui.settings, openBagOnHit: v })}
                 />
               </div>
@@ -785,6 +789,12 @@ export default function App() {
               >
                 <BellRing /> 测试提醒
               </Button>
+            </SettingsSection>
+
+            <SettingsSection title="购买助手 · 第一阶段">
+              <PurchaseAssistant preferences={ui.settings.purchaseAssistant}
+                status={ui.purchaseAssistant ?? null} busy={Boolean(ui.purchaseBusy)} notice={ui.purchaseNotice ?? null}
+                onSave={savePurchasePreferences} onPrepare={preparePurchaseBrowser} />
             </SettingsSection>
 
             <SettingsSection title="网络">
